@@ -11,6 +11,9 @@ Ein kleiner, ordnerbasierter Musikspieler für den Linux-Desktop (KDE Plasma), g
 - Medientasten und das Plasma-Medienwidget funktionieren über MPRIS, auch wenn das Fenster minimiert ist
 - Formate: MP3, FLAC, Ogg Vorbis, Opus, M4A/AAC, WAV, AIFF
 
+## Screenshot
+![simple_screenshot.png](assets/simple_screenshot.png)
+
 ## Installation
 
 ```sh

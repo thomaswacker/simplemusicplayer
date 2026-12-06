@@ -1,2 +1,5 @@
 /target
+
+# JetBrain or other ide exclude
+/.idea
 /.openidea/

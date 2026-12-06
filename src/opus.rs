@@ -5,20 +5,21 @@ use rodio::{ChannelCount, SampleRate, Source};
 use std::num::NonZero;
 use std::path::Path;
 use std::time::Duration;
-use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{CODEC_TYPE_OPUS, CodecRegistry, Decoder, DecoderOptions};
+use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
+use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
+use symphonia::core::codecs::registry::CodecRegistry;
 use symphonia::core::errors::Error;
+use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::probe::Hint;
 use symphonia_adapter_libopus::OpusDecoder;
 
 pub struct OpusSource {
     format: Box<dyn FormatReader>,
-    decoder: Box<dyn Decoder>,
+    decoder: Box<dyn AudioDecoder>,
     track_id: u32,
-    buffer: Option<SampleBuffer<f32>>,
+    samples: Vec<f32>,
     pos: usize,
     channels: ChannelCount,
     sample_rate: SampleRate,
@@ -31,45 +32,62 @@ impl OpusSource {
         let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
         let mut hint = Hint::new();
         hint.with_extension("ogg");
-        let probed = symphonia::default::get_probe()
-            .format(
+        let format = symphonia::default::get_probe()
+            .probe(
                 &hint,
                 mss,
-                &FormatOptions::default(),
-                &MetadataOptions::default(),
+                FormatOptions::default(),
+                MetadataOptions::default(),
             )
             .map_err(|e| format!("Format nicht unterstützt: {e}"))?;
-        let format = probed.format;
         let track = format
             .tracks()
             .iter()
-            .find(|t| t.codec_params.codec == CODEC_TYPE_OPUS)
+            .find(|t| {
+                matches!(&t.codec_params,
+                    Some(symphonia::core::codecs::CodecParameters::Audio(params))
+                    if params.codec == CODEC_ID_OPUS
+                )
+            })
             .ok_or("Keine Opus-Spur gefunden")?;
 
+        let audio_params = track
+            .codec_params
+            .as_ref()
+            .and_then(|cp| cp.audio())
+            .ok_or("Ungültige Audio-Parameter")?;
+
         let mut registry = CodecRegistry::new();
-        registry.register_all::<OpusDecoder>();
+        registry.register_audio_decoder::<OpusDecoder>();
         let decoder = registry
-            .make(&track.codec_params, &DecoderOptions::default())
+            .make_audio_decoder(audio_params, &AudioDecoderOptions::default())
             .map_err(|e| format!("Opus-Decoder: {e}"))?;
 
-        let params = &track.codec_params;
-        let channels = params
+        let channels = audio_params
             .channels
+            .as_ref()
             .and_then(|c| NonZero::new(c.count() as u16))
             .ok_or("Unbekannte Kanalzahl")?;
-        let sample_rate =
-            NonZero::new(params.sample_rate.unwrap_or(48_000)).ok_or("Ungültige Abtastrate")?;
-        let total_duration = params
+        // Opus gibt intern immer 48 kHz aus
+        let sample_rate = NonZero::new(48_000).expect("48000 ist nicht null");
+
+        let total_duration = track
             .time_base
-            .zip(params.n_frames)
-            .map(|(tb, n)| tb.calc_time(n).into())
+            .zip(track.num_frames)
+            .and_then(|(tb, n)| {
+                let ts = symphonia::core::units::Timestamp::try_from(n).ok()?;
+                let time = tb.calc_time(ts)?;
+                let secs = time.as_secs();
+                let nanos = (time.as_nanos() % 1_000_000_000) as u32;
+                Some(Duration::new(secs as u64, nanos))
+            })
             .filter(|d: &Duration| !d.is_zero());
 
         Ok(Self {
             track_id: track.id,
             format,
             decoder,
-            buffer: None,
+            samples: Vec::new(),
             pos: 0,
             channels,
             sample_rate,
@@ -77,34 +95,35 @@ impl OpusSource {
         })
     }
 
-    /// Decodes the next packet into `buffer`. Returns false at end of stream.
+    /// Decodes the next packet into `samples`. Returns false at end of stream.
     fn refill(&mut self) -> bool {
         loop {
             let packet = match self.format.next_packet() {
-                Ok(p) => p,
-                // End of file, or anything unrecoverable: end the track.
+                Ok(Some(p)) => p,
+                Ok(None) => return false, // End of stream
+                // Anything unrecoverable: end the track.
                 Err(_) => return false,
             };
-            if packet.track_id() != self.track_id {
+            if packet.track_id != self.track_id {
                 continue;
             }
             match self.decoder.decode(&packet) {
                 Ok(decoded) => {
-                    let needed = decoded.capacity() as u64;
-                    let spec = *decoded.spec();
-                    if spec.channels.count() != self.channels.get() as usize {
+                    let num_channels = decoded.spec().channels().count();
+                    if num_channels != self.channels.get() as usize {
                         // Channel layout changes mid-stream are not supported by our span model.
                         return false;
                     }
-                    let buf = match &mut self.buffer {
-                        Some(b) if b.capacity() >= needed as usize * spec.channels.count() => b,
-                        _ => self.buffer.insert(SampleBuffer::new(needed, spec)),
-                    };
-                    buf.copy_interleaved_ref(decoded);
-                    self.pos = 0;
-                    if !buf.samples().is_empty() {
-                        return true;
+                    let frames = decoded.frames();
+                    if frames == 0 {
+                        continue;
                     }
+
+                    let total_samples = frames * num_channels;
+                    self.samples.resize(total_samples, 0.0);
+                    decoded.copy_to_slice_interleaved(&mut self.samples);
+                    self.pos = 0;
+                    return true;
                 }
                 // Corrupt packet: skip it and keep going.
                 Err(Error::DecodeError(_)) => continue,
@@ -119,9 +138,7 @@ impl Iterator for OpusSource {
 
     fn next(&mut self) -> Option<f32> {
         loop {
-            if let Some(buf) = &self.buffer
-                && let Some(&s) = buf.samples().get(self.pos)
-            {
+            if let Some(&s) = self.samples.get(self.pos) {
                 self.pos += 1;
                 return Some(s);
             }
@@ -152,17 +169,24 @@ impl Source for OpusSource {
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
         let target = self.total_duration.map_or(pos, |d| pos.min(d));
+        let secs = target.as_secs();
+        let nanos = target.subsec_nanos();
+        let time = symphonia::core::units::Time::try_new(secs as i64, nanos).ok_or_else(|| {
+            rodio::source::SeekError::Other(std::sync::Arc::new(
+                symphonia::core::errors::Error::DecodeError("Invalid time".into()),
+            ))
+        })?;
         self.format
             .seek(
                 SeekMode::Accurate,
                 SeekTo::Time {
-                    time: target.into(),
+                    time,
                     track_id: Some(self.track_id),
                 },
             )
             .map_err(|e| rodio::source::SeekError::Other(std::sync::Arc::new(e)))?;
         self.decoder.reset();
-        self.buffer = None;
+        self.samples.clear();
         self.pos = 0;
         Ok(())
     }
