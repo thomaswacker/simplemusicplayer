@@ -173,7 +173,7 @@ impl Source for OpusSource {
         let nanos = target.subsec_nanos();
         let time = symphonia::core::units::Time::try_new(secs as i64, nanos).ok_or_else(|| {
             rodio::source::SeekError::Other(std::sync::Arc::new(
-                symphonia::core::errors::Error::DecodeError("Invalid time".into()),
+                symphonia::core::errors::Error::DecodeError("Invalid time"),
             ))
         })?;
         self.format
