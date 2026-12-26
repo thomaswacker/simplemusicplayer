@@ -15,6 +15,9 @@ const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp"];
 /// Typical cover file names (without extension), preferred over other images.
 pub const COVER_NAMES: &[&str] = &["cover", "folder", "front", "album", "albumart"];
 
+/// Larger images are not loaded as covers.
+const MAX_COVER_SIDE: u32 = 16_384;
+
 #[derive(Debug, Clone)]
 pub struct Entry {
     pub name: String,
@@ -92,14 +95,22 @@ fn cover_candidates(dir: &Path) -> Vec<PathBuf> {
 pub fn load_cover(dir: &Path, size: u32) -> Option<image::RgbaImage> {
     cover_candidates(dir).iter().find_map(|path| {
         // Trust the content rather than the extension.
-        let img = image::ImageReader::open(path)
+        let mut reader = image::ImageReader::open(path)
             .ok()?
             .with_guessed_format()
-            .ok()?
-            .decode()
             .ok()?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_COVER_SIDE);
+        limits.max_image_height = Some(MAX_COVER_SIDE);
+        reader.limits(limits);
+        let img = reader.decode().ok()?;
+        // Crop before scaling: `resize_to_fill` would first scale the whole image,
+        // which needs gigabytes for extremely narrow ones.
+        let side = img.width().min(img.height());
+        let (x, y) = ((img.width() - side) / 2, (img.height() - side) / 2);
         Some(
-            img.resize_to_fill(size, size, image::imageops::FilterType::Triangle)
+            img.crop_imm(x, y, side, side)
+                .resize_exact(size, size, image::imageops::FilterType::Triangle)
                 .into_rgba8(),
         )
     })
@@ -213,6 +224,18 @@ mod tests {
         let thumb = load_cover(&dir, 8).unwrap();
         assert_eq!(thumb.dimensions(), (8, 8));
         assert_eq!(*thumb.get_pixel(4, 4), red);
+
+        // Extremely narrow images: cheap to scale, or rejected if beyond the limit.
+        let narrow = dir.join("cover.png");
+        image::RgbaImage::from_pixel(1, MAX_COVER_SIDE, red)
+            .save(&narrow)
+            .unwrap();
+        assert_eq!(load_cover(&dir, 96).unwrap().dimensions(), (96, 96));
+        std::fs::remove_file(dir.join("scan 2.png")).unwrap();
+        image::RgbaImage::from_pixel(1, 1_000_000, red)
+            .save(&narrow)
+            .unwrap();
+        assert!(load_cover(&dir, 96).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
