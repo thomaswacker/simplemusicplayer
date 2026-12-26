@@ -107,7 +107,6 @@ fn signed(dir: SeekDirection, ms: i64) -> i64 {
 
 /// Looks for a typical cover image next to the track and returns it as `file://` URL.
 fn find_cover(track: &Path) -> Option<String> {
-    const NAMES: &[&str] = &["cover", "folder", "front", "album", "albumart"];
     const EXTS: &[&str] = &["jpg", "jpeg", "png", "webp"];
     let dir = track.parent()?;
     let entries = std::fs::read_dir(dir).ok()?;
@@ -122,7 +121,7 @@ fn find_cover(track: &Path) -> Option<String> {
         };
         let stem = stem.to_ascii_lowercase();
         let ext = ext.to_ascii_lowercase();
-        if EXTS.contains(&ext.as_str()) && NAMES.contains(&stem.as_str()) {
+        if EXTS.contains(&ext.as_str()) && crate::library::COVER_NAMES.contains(&stem.as_str()) {
             found = Some(path);
             break;
         }

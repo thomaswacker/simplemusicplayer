@@ -23,6 +23,13 @@ const TEXT_DIM: Color32 = Color32::from_rgb(0x9A, 0x9A, 0xA8);
 const FOLDER: Color32 = Color32::from_rgb(0xC9, 0xB8, 0x7A);
 const ERROR: Color32 = Color32::from_rgb(0xFF, 0x8A, 0x80);
 
+const TRACK_ROW_HEIGHT: f32 = 34.0;
+/// Folder rows are taller, so that covers are recognizable.
+const FOLDER_ROW_HEIGHT: f32 = 56.0;
+const COVER_SIZE: f32 = 48.0;
+/// Thumbnail resolution: twice the shown size, for HiDPI displays.
+const COVER_PIXELS: u32 = 2 * COVER_SIZE as u32;
+
 const SEEK_STEP_MS: i64 = 10_000;
 
 pub struct MusicApp {
@@ -39,6 +46,10 @@ pub struct MusicApp {
     durations: HashMap<PathBuf, Option<Duration>>,
     /// Lengths of the shown folder's tracks, read in the background.
     duration_rx: Option<Receiver<(PathBuf, Option<Duration>)>>,
+    /// Folder covers loaded so far (`None`: no usable image), kept across folders.
+    covers: HashMap<PathBuf, Option<egui::TextureHandle>>,
+    /// Covers of the shown folder's sub folders, loaded in the background.
+    cover_rx: Option<Receiver<(PathBuf, Option<egui::ColorImage>)>>,
     ctx: egui::Context,
 }
 
@@ -71,6 +82,8 @@ impl MusicApp {
             window_title: String::new(),
             durations: HashMap::new(),
             duration_rx: None,
+            covers: HashMap::new(),
+            cover_rx: None,
             ctx: cc.egui_ctx.clone(),
         };
         app.navigate(start);
@@ -90,6 +103,7 @@ impl MusicApp {
         }
         self.current_dir = dir;
         self.load_durations();
+        self.load_covers();
         let tracks = self.listing.tracks.iter().map(|t| t.path.clone()).collect();
         self.player.send(Command::Browse(tracks));
         if self.config.last_dir.as_ref() != Some(&self.current_dir) {
@@ -143,8 +157,64 @@ impl MusicApp {
         }
     }
 
+    /// Loads the covers of the shown sub folders not known yet on a worker thread,
+    /// in the same way as `load_durations`.
+    fn load_covers(&mut self) {
+        let missing: Vec<PathBuf> = self
+            .listing
+            .dirs
+            .iter()
+            .filter(|d| !self.covers.contains_key(&d.path))
+            .map(|d| d.path.clone())
+            .collect();
+        if missing.is_empty() {
+            self.cover_rx = None;
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.cover_rx = Some(rx);
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            for path in missing {
+                let cover = library::load_cover(&path, COVER_PIXELS).map(|img| {
+                    let size = [img.width() as usize, img.height() as usize];
+                    egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw())
+                });
+                if tx.send((path, cover)).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn poll_covers(&mut self) {
+        if let Some(rx) = &self.cover_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok((path, cover)) => {
+                        let texture = cover.map(|img| {
+                            let name = path.to_string_lossy();
+                            self.ctx
+                                .load_texture(name, img, egui::TextureOptions::LINEAR)
+                        });
+                        self.covers.insert(path, texture);
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.cover_rx = None;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     fn refresh(&mut self) {
-        // Files may have changed: read their lengths again.
+        // Files may have changed: read lengths and covers again.
+        for d in &self.listing.dirs {
+            self.covers.remove(&d.path);
+        }
         for t in &self.listing.tracks {
             self.durations.remove(&t.path);
         }
@@ -433,7 +503,10 @@ impl MusicApp {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 for d in &self.listing.dirs {
-                    if list_row(ui, Icon::Folder, FOLDER, &d.name, None, false, snap.status).clicked() {
+                    let cover = self.covers.get(&d.path).and_then(Option::as_ref);
+                    if list_row(ui, Lead::Folder(cover), &d.name, None, false, snap.status)
+                        .clicked()
+                    {
                         open_dir = Some(d.path.clone());
                     }
                 }
@@ -446,15 +519,7 @@ impl MusicApp {
                         .copied()
                         .flatten()
                         .map(|d| time_text(d.as_secs_f32()));
-                    let row = list_row(
-                        ui,
-                        Icon::Note,
-                        TEXT_DIM,
-                        &name,
-                        len.as_deref(),
-                        active,
-                        snap.status,
-                    );
+                    let row = list_row(ui, Lead::Track, &name, len.as_deref(), active, snap.status);
                     if row.clicked() {
                         play = Some(i);
                     }
@@ -652,6 +717,7 @@ impl eframe::App for MusicApp {
         let snap = self.player.snapshot();
         self.poll_folder_dialog();
         self.poll_durations();
+        self.poll_covers();
         self.handle_keys(&ctx, &snap);
         self.sync_config(&snap, &ctx);
         self.update_title(&snap, &ctx);
@@ -793,16 +859,25 @@ fn play_button(
     resp.on_hover_text(tip)
 }
 
+/// What a list row starts with; also determines its height.
+enum Lead<'a> {
+    Track,
+    /// The folder's cover, or the folder icon without one.
+    Folder(Option<&'a egui::TextureHandle>),
+}
+
 fn list_row(
     ui: &mut egui::Ui,
-    icon: Icon,
-    icon_color: Color32,
+    lead: Lead<'_>,
     name: &str,
     trailing: Option<&str>,
     active: bool,
     status: Status,
 ) -> egui::Response {
-    let height = 34.0;
+    let (height, lead_center, text_left) = match lead {
+        Lead::Track => (TRACK_ROW_HEIGHT, 20.0, 38.0),
+        Lead::Folder(_) => (FOLDER_ROW_HEIGHT, 4.0 + COVER_SIZE / 2.0, COVER_SIZE + 14.0),
+    };
     let (rect, resp) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
     if !ui.is_rect_visible(rect) {
@@ -822,20 +897,22 @@ fn list_row(
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let icon_rect = Rect::from_center_size(
-        egui::pos2(rect.left() + 20.0, rect.center().y),
-        Vec2::splat(18.0),
-    );
-    let (icon, icon_color) = if active {
-        let i = match status {
-            Status::Playing => Icon::VolumeHigh,
-            _ => Icon::Pause,
-        };
-        (i, ACCENT)
-    } else {
-        (icon, icon_color)
-    };
-    icons::paint(painter, icon_rect, icon, icon_color);
+    let center = egui::pos2(rect.left() + lead_center, rect.center().y);
+    let square = |size: f32| Rect::from_center_size(center, Vec2::splat(size));
+    match lead {
+        Lead::Track => {
+            let (icon, color) = match (active, status) {
+                (false, _) => (Icon::Note, TEXT_DIM),
+                (true, Status::Playing) => (Icon::VolumeHigh, ACCENT),
+                (true, _) => (Icon::Pause, ACCENT),
+            };
+            icons::paint(painter, square(18.0), icon, color);
+        }
+        Lead::Folder(Some(cover)) => egui::Image::new(cover)
+            .corner_radius(4)
+            .paint_at(ui, square(COVER_SIZE)),
+        Lead::Folder(None) => icons::paint(painter, square(32.0), Icon::Folder, FOLDER),
+    }
 
     // Right-aligned extra text (track length).
     let mut trailing_w = 0.0;
@@ -854,13 +931,16 @@ fn list_row(
 
     let text_color = if active { Color32::WHITE } else { TEXT };
     let font = FontId::proportional(14.5);
-    let max_w = rect.width() - 46.0 - trailing_w;
+    let max_w = rect.width() - text_left - 8.0 - trailing_w;
     let galley = ui.fonts_mut(|f| {
         let mut job = egui::text::LayoutJob::simple_singleline(name.to_owned(), font, text_color);
         job.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
         f.layout_job(job)
     });
-    let pos = egui::pos2(rect.left() + 38.0, rect.center().y - galley.size().y / 2.0);
+    let pos = egui::pos2(
+        rect.left() + text_left,
+        rect.center().y - galley.size().y / 2.0,
+    );
     painter.galley(pos, galley, text_color);
     resp
 }

@@ -5,6 +5,7 @@ Ein kleiner, ordnerbasierter Musikspieler für den Linux-Desktop (KDE Plasma), g
 ![Screenshot](simplemusicplayer.png)
 
 - Startordner wählen, Unterordner durchblättern, Titel anklicken: der Ordner wird zur Wiedergabeliste
+- Ordner zeigen das darin liegende Bild (bevorzugt `cover`, `folder`, `front` …) statt des Ordnersymbols
 - Play/Pause, vorheriger/nächster Titel, Spulen, Lautstärke, Stummschalten
 - Nach dem Ende eines Titels geht es automatisch mit dem nächsten weiter
 - Beim Beenden merkt er sich Titel und Stelle; beim nächsten Start steht der Titel pausiert dort bereit
